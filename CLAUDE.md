@@ -375,3 +375,60 @@ public class UserQueryRepository {
 | `src/main/java/.../common/ErrorCode.java` | 전체 에러 코드 목록 |
 | `src/main/java/.../model/response/RestResponse.java` | API 응답 공통 래퍼 클래스 |
 | `src/main/resources/mapper/` | MyBatis XML 매퍼 모음 |
+
+---
+
+## 8. 장애 대응 (Runbook)
+
+### 8-1. 특정 페이지만 401 Unauthorized — 톰캣 JSP 캐시 손상
+
+**증상**
+- 특정 한 페이지(예: `/gma/main/emc/add`)만 401 반환, 다른 페이지는 정상
+- 로그인 재시도 / 쿠키·캐시 클리어 / 시크릿 모드로도 해결 안 됨
+- 과거에 해당 URL이 GMA가 아닌 다른 앱(HCT 등) 파비콘으로 보였던 적 있음
+- 컨트롤러·SecurityConfig 코드상 다른 정상 페이지와 차이가 없음
+
+**원인**
+- 톰캣이 JSP를 컴파일해 `work/` 디렉토리에 캐싱한 클래스 파일이 손상된 상태로 stuck
+- JWT/세션 문제가 아니라 **서버 측 캐시 문제** → 클라이언트 측 조치(재로그인, 쿠키 삭제)로는 절대 풀리지 않음
+
+**진단 (먼저 확인)**
+1. **다른 `/add` 페이지 접속 테스트** — `/gma/main/safety/add`, `/gma/main/sar/add`, `/gma/main/rf/add`
+   - 다른 페이지 정상 → 톰캣 캐시 문제 거의 확실
+   - 모두 401 → 다른 원인 (JWT 설정, 라우팅 등) 추가 진단 필요
+2. 운영 로그에서 해당 URL 요청 시점 401 스택트레이스 확인 (선택)
+
+**해결 — GMA 재시작**
+```bash
+# 1. 현재 GMA PID 확인
+ps -ef | grep gma.war | grep -v grep
+# → user <PID> ... gma.war
+
+# 2. 종료
+kill <PID>
+
+# 3. 종료 확인 (5~10초 안에 빈 결과)
+ps -ef | grep gma.war | grep -v grep
+
+# 4. 재시작 (기존 실행 옵션과 동일)
+cd /home/user/gma
+nohup java -Dspring.profiles.active=prd \
+  -Djasypt.encryptor.password=dmonster \
+  -jar gma.war > gma.out 2>&1 &
+
+# 5. 부팅 확인 ("Started GmaApplication" 로그)
+tail -f /home/user/logs/$(date +%Y-%m)/logFile.$(date +%Y-%m-%d).0.log
+
+# 6. 포트 확인
+ss -tlnp | grep 8084
+```
+
+**영향**
+- 다운타임 약 30초~1분
+- JWT는 stateless라 사용자 토큰은 재시작 후에도 유효
+- 진행 중 요청만 실패 (사용자가 새로고침하면 OK)
+
+**주의**
+- 종료가 안 될 때만 `kill -9 <PID>` (SIGKILL) — JVM 정리 시간을 우선 30초 정도 줄 것
+- 운영 트래픽이 적은 시간대 권장
+- 재시작 후 문제 페이지 + 다른 핵심 기능 한 번 동작 확인
